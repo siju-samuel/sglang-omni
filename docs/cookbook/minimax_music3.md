@@ -31,7 +31,7 @@ source .venv/bin/activate
 uv pip install -v -e .   # drop -e for a non-editable install
 ```
 
-On Intel GPUs, first follow the [Intel XPU installation instructions](../other_platforms/installation_xpu.md), then replace `CUDA_VISIBLE_DEVICES` in the commands below with `ZE_AFFINITY_MASK` (for example, `ZE_AFFINITY_MASK=0` or `ZE_AFFINITY_MASK=0,1`).
+On Intel GPUs, first follow the [Intel XPU installation instructions](../other_platforms/installation_xpu.md), then replace `CUDA_VISIBLE_DEVICES` in the commands below with `ZE_AFFINITY_MASK`. A 24 GB Intel GPU cannot hold both stages, so use the dual-GPU command there (`ZE_AFFINITY_MASK=0,1`).
 
 **Single GPU** (colocate both stages):
 

@@ -6,7 +6,8 @@ For NVIDIA GPUs, use the [CUDA installation](../get_started/installation.md).
 
 ## Prerequisites
 
-- Python 3.11 or 3.12, and an Intel GPU driver (`/dev/dri/renderD*` present).
+- Python 3.11 or 3.12.
+- An Intel GPU driver with Level Zero (`libze1` and `libze-intel-gpu1`, with `/dev/dri/renderD*` present). The Docker image pins compute-runtime 26.27.39122.11 with IGC 2.38.2. An older driver can return wrong results without an error: on 25.48 with IGC 2.24.8, `torch==2.13.0+xpu` returned wrong `nonzero`, `unique` and boolean-indexing results. The driver check in [Verify the installation](#verify-the-installation) catches it.
 - `setuptools` ≥ 77.0.0 in the target environment for manual installation.
 - The **PyTorch XPU stack** and an **XPU SGLang build** — reuse an existing working
   `torch+xpu` env if you have one. See [Runtime environment](#runtime-environment-important)
@@ -21,8 +22,7 @@ docker build -f docker/xpu.Dockerfile -t sglang-omni:xpu .
 docker run -it --device /dev/dri --shm-size 32g --ipc host --network host sglang-omni:xpu
 ```
 
-Built on Intel Deep Learning Essentials with the `+xpu` torch wheels. It deliberately does **not**
-source oneAPI — see [Runtime environment](#runtime-environment-important).
+Built on Intel Deep Learning Essentials with the `+xpu` torch wheels. The base image already exports the oneAPI environment (`SETVARS_COMPLETED=1`, with oneAPI's oneCCL, MPI and compiler libraries on `LD_LIBRARY_PATH`), and the image adds no `setvars.sh` call of its own. The `+xpu` torch libraries load the oneCCL and SYCL runtime installed with them through their RPATH. See [Runtime environment](#runtime-environment-important).
 
 <a id="option-b-install-into-an-existing-xpu-env-recommended-here"></a>
 
@@ -40,7 +40,7 @@ environment so it can read the project's license metadata.
 The helper swaps in `pyproject_xpu.toml`, installs with the XPU index, then restores the CUDA one:
 
 ```bash
-git clone git@github.com:sgl-project/sglang-omni.git
+git clone https://github.com/sgl-project/sglang-omni.git
 cd sglang-omni
 
 # dry-run first — shows the commands, installs nothing
@@ -50,12 +50,7 @@ PYTHON=$(which python) scripts/xpu/install_xpu.sh --check
 PYTHON=$(which python) scripts/xpu/install_xpu.sh
 ```
 
-Pick extras with `--extras` (comma-separated). `[eval]` adds SeedTTS/WER tools
-and tests; `[all]` is an alias. See [Fun-CosyVoice3](#fun-cosyvoice3-text-to-speech-single-xpu),
-[Zonos2](#zonos2-moe-tts-single-xpu), [Audar-TTS](#audar-tts-v1-turbo-arabic-tts-with-voice-cloning-single-xpu),
-and [Haru](#haru-full-duplex-speech-to-speech-single-xpu) for their optional dependencies,
-and [Fish Audio Drama 3](#fish-audio-drama-3-moe-tts-multi-xpu-tensor-parallel) for
-packages that install outside the manifest.
+Pick extras with `--extras` (comma-separated). `pyproject_xpu.toml` has four: `eval` adds SeedTTS/WER tools and tests, `all` is an alias for it, and [Fun-CosyVoice3](#fun-cosyvoice3-text-to-speech-single-xpu) and [Haru](#haru-full-duplex-speech-to-speech-single-xpu) each have one of their own. [Qwen3-TTS](#qwen3-tts-text-to-speech-single-xpu), [Zonos2](#zonos2-moe-tts-single-xpu), [Audar-TTS](#audar-tts-v1-turbo-arabic-tts-with-voice-cloning-single-xpu) and [Fish Audio Drama 3](#fish-audio-drama-3-moe-tts-multi-xpu-tensor-parallel) install their packages outside the manifest, as their sections show.
 
 ```bash
 scripts/xpu/install_xpu.sh --extras eval           # core + SeedTTS/WER eval + tests
@@ -83,6 +78,7 @@ It cannot be pinned even as a range: every published wheel requires `flashinfer_
 git clone https://github.com/sgl-project/sglang && cd sglang
 git checkout v1.0.0   # the pinned release
 cd python && cp pyproject_xpu.toml pyproject.toml
+pip install setuptools-scm   # without it the build records SGLang as version 0.0.0
 pip install -e . --no-build-isolation --extra-index-url https://download.pytorch.org/whl/xpu --extra-index-url https://docs.sglang.io/whl/xpu/
 pip install --no-deps xgrammar==0.1.33
 ```
@@ -101,8 +97,11 @@ selects `+xpu`.
 python -c "import sglang_omni, torch; print(sglang_omni.__file__, torch.__version__)"
 which sgl-omni
 
-# device-layer unit tests (CPU, no GPU) — needs pytest, which ships in the
-# `[eval]` extra (install with `.[eval]`, or `pip install pytest` first)
+# driver check: must print 10; any other number means the GPU driver is too old for this torch
+python -c "import torch; print(torch.nonzero(torch.ones(10, dtype=torch.bool, device='xpu')).numel())"
+
+# device-layer unit tests (five run without a GPU, one needs an XPU) — needs pytest, which ships in the
+# `eval` extra (scripts/xpu/install_xpu.sh --extras eval), or `pip install pytest` first
 pytest tests/unit_test/xpu/test_device_layer.py -v
 ```
 
@@ -113,7 +112,7 @@ pytest tests/unit_test/xpu/test_device_layer.py -v
 ### Runtime environment (important)
 
 Run in the **PyTorch-XPU environment as-is** — do **not** `source /opt/intel/oneapi/setvars.sh`.
-The `+xpu` wheels ship their own oneCCL/SYCL/Level-Zero; a system oneAPI puts a different oneCCL/UCX
+The `+xpu` wheels ship their own oneCCL and SYCL runtime, with its Level Zero adapter; a system oneAPI puts a different oneCCL/UCX
 on the library path, conflicting with the bundled `libccl` and crashing multi-XPU `xccl` collectives.
 
 No extra environment variables are needed — the XPU backend is auto-detected. If a Triton JIT
@@ -211,7 +210,7 @@ Add `--enable-realtime` to accept native 16 kHz mono PCM16 over `/v1/realtime`.
 
 The streaming encoder captures its subsequent-window batch sizes at startup on XPU as on CUDA, which roughly halves the steady-state streaming window; pass `--asr.factory.enable_encoder_cuda_graph false` to run entirely eager. See the [Nemotron cookbook](../cookbook/nemotron3_5_asr.md) for request parameters.
 
-**Expected result:** The JSON response contains the transcription and segment timestamps.
+**Expected result:** The JSON response contains the transcription in `text`, the clip's `duration`, and one segment spanning the whole clip.
 
 ### Ming-3.0-ASR-Tiny (speech-to-text, single XPU)
 
@@ -252,7 +251,7 @@ sgl-omni serve \
   --host 0.0.0.0 --port 8000
 ```
 
-Each of the config's three engine settings is what a 24 GB card needs beside the model:
+Besides naming the draft, the config changes three engine settings, each of them what a 24 GB card needs beside the model:
 
 - `enable_linear_replayssm_spec: true` replaces the recurrent verify's per-draft Kimi delta attention state snapshots with a per-slot ring of the draft tokens' raw inputs. The ring's default length of 16 already holds DSpark's 9-token verify window, so `linear_replayssm_cache_len` stays untouched.
 - `max_running_requests: 32` halves the request slots the verify reserves that recurrent state for. At 32 slots the KV pool is 24,357 tokens, against 170,496 for plain decoding; at the stock 64 slots even ReplaySSM starts with only the 1,708-token floor. The decode graph buckets follow this cap on their own, so `cuda_graph_max_bs` stays untouched too.
@@ -370,12 +369,7 @@ See the [Nemotron 3 Diarization cookbook](../cookbook/nemotron_diarization.md) f
 
 Qwen3-TTS automatically selects the `intel_xpu` attention backend when the platform and the engine stage device are both XPU. Setting any of `attention_backend`, `prefill_attention_backend`, or `decode_attention_backend` in `server_args_overrides` takes precedence over this default. CPU stages on an XPU host are unaffected.
 
-Qwen3-TTS needs the upstream `qwen-tts` package. The Docker image includes it; in an existing XPU environment,
-install it here, because `pyproject_xpu.toml` deliberately does not pin it.
-`--no-deps` is required on both lines: `qwen-tts` pins Transformers 4.57.3, which
-would replace this project's 5.19.0, and resolving `sox` lifts `numpy` past the
-`numba==0.65.1` ceiling. See
-[docs/cookbook/qwen3_tts.md](../cookbook/qwen3_tts.md).
+Qwen3-TTS needs the upstream `qwen-tts` package. The Docker image includes it; in an existing XPU environment, install it here, because `pyproject_xpu.toml` deliberately does not pin it. `--no-deps` is required on the `qwen-tts` line: `qwen-tts` pins Transformers 4.57.3, which would replace this project's 5.19.0. See [docs/cookbook/qwen3_tts.md](../cookbook/qwen3_tts.md).
 
 ```bash
 apt-get update && apt-get install -y sox   # the Python sox package shells out to it
@@ -476,8 +470,7 @@ stages:
       incremental_codec_compile: false
 ```
 
-An explicit stage value wins over the pipeline default. See the platform-neutral
-defaults in [docs/cookbook/qwen3_tts.md](../cookbook/qwen3_tts.md).
+An explicit stage value wins over the pipeline default. See the platform-neutral [codec decoding defaults](../cookbook/qwen3_tts/tuning.md#codec-decoding-defaults).
 
 ### Higgs Audio v3 (text-to-speech, single XPU)
 
@@ -578,6 +571,8 @@ resolve the CUDA project file. Then clone CosyVoice with its Matcha-TTS submodul
 scripts/xpu/install_xpu.sh --extras fun-cosyvoice3
 export PYTHONPATH="${COSYVOICE_PATH}:${COSYVOICE_PATH}/third_party/Matcha-TTS:$PYTHONPATH"
 ```
+
+Served by its Hugging Face id, as below, the model also loads its DSpark draft by default; see [speculative decoding on XPU](#speculative-decoding-dflash-and-dspark-drafts).
 
 **Launch**
 
@@ -741,15 +736,7 @@ and is applied automatically.
 
 ### Haru (full-duplex speech-to-speech, single XPU)
 
-Haru needs the `[haru]` extra (`haru-speech==0.1.1`). Install it through the helper above, not
-with `pip install -e ".[haru]"`, which would resolve the CUDA project file. Only Haru-4B is
-validated on XPU; Haru-122B-A10B-Preview needs about 247 GB of weights. On XPU the stage pins
-`mem_fraction_static` to 0.85, because a 24 GB card cannot hold SGLang's automatic activation
-reserve. Leave `--codec_backend` at `auto`, which picks the torch codec here: `triton` replays
-CUDA graphs, so off CUDA the stage fails at startup. A long character card is bounded by the
-session-open deadline rather than by memory — an 8k-character card prefills in about 6 s, while
-a 28k-character card overruns the fixed 30 s session-open deadline, which no flag raises, and
-the session closes with `session_open_timeout`.
+Haru needs the `[haru]` extra (`haru-speech==0.1.1`). Install it through the helper above, not with `pip install -e ".[haru]"`, which would resolve the CUDA project file. Only Haru-4B is validated on XPU; Haru-122B-A10B-Preview needs about 247 GB of weights. On XPU the stage defaults `mem_fraction_static` to 0.85, because a 24 GB card cannot hold SGLang's automatic activation reserve; `--haru.engine.mem_fraction_static` still overrides it. Leave `--codec_backend` at `auto`, which picks the torch codec here: `triton` replays CUDA graphs, so off CUDA the stage fails at startup. A long character card is bounded by the session-open deadline rather than by memory — an 8k-character card prefills in about 6 s, while a 28k-character card overruns the fixed 30 s session-open deadline, which no flag raises, and the session closes with `session_open_timeout`.
 
 ```bash
 scripts/xpu/install_xpu.sh --extras haru
@@ -792,7 +779,7 @@ hf download fishaudio/drama-3
 
 The second command covers what the codec loader imports and lets pip keep the protobuf the rest of the XPU stack already uses. `descript-audiotools` also declares `ipython` and `matplotlib`, which only its notebook and plotting helpers import, so they are left out.
 
-The 37.0 GiB of engine weights do not fit one 24 GB card, so the single-GPU configuration in the cookbook needs tensor parallelism here. Four ranks hold 9.69 GiB of weights each, measured on Arc Pro B60, which leaves room for the KV cache at the stock `tts_engine` memory fraction. The vocoder needs a larger share than its 0.15 default: 0.15 of a 24 GB card is 3.59 GiB, and after 2.90 GiB of weights and graphs that leaves 371 padded frames per decode, fewer than one `max_new_tokens=2048` request, so the stage refuses to start. The `drama-3-int4` checkpoint is CUDA-only because GPTQ-Marlin has no XPU kernel.
+The 37.0 GiB of engine weights do not fit one 24 GB card, so the single-GPU configuration in the [cookbook](../cookbook/fishaudio_drama3.md) needs tensor parallelism here. Four ranks hold 9.69 GiB of weights each, measured on Arc Pro B60, which leaves room for the KV cache at the stock `tts_engine` memory fraction. The vocoder needs a larger share than its 0.15 default: 0.15 of a 24 GB card is 3.59 GiB, and after 2.90 GiB of weights and graphs that leaves 371 padded frames per decode, fewer than one `max_new_tokens=2048` request, so the stage refuses to start. The `drama-3-int4` checkpoint is CUDA-only because GPTQ-Marlin has no XPU kernel.
 
 **Launch**
 
@@ -817,7 +804,7 @@ curl -s -X POST http://localhost:8000/v1/audio/speech \
   -o out.wav
 ```
 
-Voice cloning through `references` and streaming with `"stream": true` and `"response_format": "pcm"` both work as documented in the cookbook. The GDN prefill graphs stay off on XPU: Level Zero loses the device in the captured extend's `chunk_gated_delta_rule_fwd_h` kernel at the 512-token bucket, and the startup log reports that they are off. Prefill, first-frame and vocoder window graphs all capture normally. The codebook samplers, the fused tower layers and the codec transformer run their PyTorch paths, as on any non-CUDA platform, and each logs that at startup.
+Voice cloning through `references` and streaming with `"stream": true` and `"response_format": "pcm"` both work as documented in the [cookbook](../cookbook/fishaudio_drama3.md). The GDN prefill graphs stay off on XPU: Level Zero loses the device in the captured extend's `chunk_gated_delta_rule_fwd_h` kernel at the 512-token bucket, and the startup log reports that they are off. Prefill, first-frame and vocoder window graphs all capture normally. The codebook samplers, the fused tower layers and the codec transformer run their PyTorch paths, as on any non-CUDA platform, and each logs that at startup.
 
 **Expected result:** `out.wav` holds 44.1 kHz mono speech of the requested text.
 
@@ -954,12 +941,7 @@ python examples/run_nemotron_voicechat.py \
 
 ### Audar-TTS-V1 Turbo (Arabic TTS with voice cloning, single XPU)
 
-The `audar-tts` extra builds `llama-cpp-python` for the CPU and pins `torchao==0.13.0`
-rather than an `+xpu` build. Build a SYCL wheel of the same version instead, with
-oneAPI sourced in the build shell only. `GGML_OPENMP=OFF` avoids a `libiomp5.so` the
-environment does not ship, and `GGML_SYCL_DNN=OFF` avoids a second SYCL runtime. Then
-install it, NeuCodec, and the XPU build of `torchao` whose `nf4tensor` module
-NeuCodec's `torchtune` imports, all with `--no-deps`:
+`pyproject_xpu.toml` has no `audar-tts` extra: the CUDA manifest's one builds `llama-cpp-python` for the CPU and pins `torchao==0.13.0` rather than an `+xpu` build. Build a SYCL wheel of the same version instead, with oneAPI sourced in the build shell only. `GGML_OPENMP=OFF` avoids a `libiomp5.so` the environment does not ship, and `GGML_SYCL_DNN=OFF` avoids a second SYCL runtime. Then install it, NeuCodec, and the XPU build of `torchao` whose `nf4tensor` module NeuCodec's `torchtune` imports, all with `--no-deps`:
 
 ```bash
 (
@@ -1063,12 +1045,7 @@ curl -s -X POST http://localhost:8000/v1/chat/completions \
 
 ### MiniCPM-o 4.5 (omni chat and speech, single XPU)
 
-On a 24 GB card the defaults need four changes. The thinker's weights take about 15 GB and
-its default memory fraction leaves the KV cache no room, so raise it. The talker reserves
-KV for 131072 tokens (7.5 GB) unless capped. Code2Wav's `torch.compile` is validated on CUDA
-only and refuses to start on XPU. And on `torch==2.14.0+xpu`, matmuls and convolutions on
-Code2Wav's default high-priority decode stream crash the process on the first device, so
-give that stream normal priority:
+On a 24 GB card the defaults need four changes, made with the five flags below. The thinker's weights take about 15 GB and its default memory fraction leaves the KV cache no room, so raise it. The talker reserves KV for 131072 tokens (7.5 GB) unless capped. Code2Wav's `torch.compile` is validated on CUDA only and refuses to start on XPU. And on `torch==2.14.0+xpu`, matmuls and convolutions on Code2Wav's default high-priority decode stream crash the process on the first device, so give that stream normal priority:
 
 **Launch**
 
@@ -1104,10 +1081,13 @@ audio input, and voice cloning.
 **Expected result:** Play `out.wav` to hear the input text.
 
 ### MiniMax Music 3 (text-to-music, two XPUs)
+
+With two cards visible, the default layout puts the AR stage on the first card and the DiT/DAV stage on the second. With one card visible it puts both stages on that card, which a 24 GB card cannot hold (the AR language model alone is 16 GiB), so expose two cards:
+
 **Launch**
 
 ```bash
-sgl-omni serve --model-path MiniMaxAI/MiniMax-Music3 --port 8000 --mem-fraction-static 0.7
+ZE_AFFINITY_MASK=0,1 sgl-omni serve --model-path MiniMaxAI/MiniMax-Music3 --port 8000 --mem-fraction-static 0.7
 ```
 
 **Request**
@@ -1162,6 +1142,7 @@ Ming-flash-omni-2.0's thinker holds 194 GiB of bf16 weights, so on 24 GB cards i
 `cpu_offload_gb 190`. Offload re-uploads weights inside a captured region and outside the KV budget,
 so disable the decode graph and keep `--mem-fraction-static` at 0.30. Staging the offloaded weights
 can take longer than the default 600 s startup timeout.
+
 **Launch**
 
 ```bash
@@ -1186,6 +1167,7 @@ curl -s -X POST http://localhost:8000/v1/chat/completions \
 Speech needs a voice preset, and the published checkpoint ships no `talker/data`. Register a short
 reference recording and its transcript in the downloaded checkpoint, then select it with
 `--talker.factory.voice`; the talker takes a second card:
+
 **Launch**
 
 ```bash
@@ -1210,6 +1192,7 @@ RoPE is sgl-kernel's SYCL JIT kernel, which needs `icpx` on `PATH`; add the comp
 alone rather than sourcing `setvars.sh`. Its fp32 MoE routing needs the `sglang-kernel-xpu`
 wheel that SGLang v1.0.0 pins (0.6.0); sgl-kernel builds older than 0.3.0 fail with
 `"fused_topk_softmax_kernel" not implemented for 'Float'`.
+
 **Launch**
 
 ```bash
@@ -1267,22 +1250,24 @@ curl -s -X POST http://localhost:8000/v1/audio/transcriptions \
 
 **Expected result:** The JSON response contains the transcription in `text`.
 
-Health check for any of the above: `curl http://localhost:8000/v1/models`.
+Health check for any of the above: `curl -fS http://localhost:8000/health` reports `healthy` once warmup finishes and returns HTTP 503 before that. `/v1/models` lists the served model name and already answers during warmup.
 
-> **Expected on XPU:** `Failed to import mooncake` / `Failed to import nixl` warnings are harmless
+> **Expected on XPU:** `Failed to import mooncake` / `Failed to import nixl` errors at startup are harmless
 > — those CUDA-only transfer backends are omitted; tensors move through the `shm` relay instead.
 
 > Support status: **Qwen3-ASR, Whisper ASR, Fun-ASR-Nano, Nemotron 3.5 ASR, MOSS-Transcribe-Diarize, ARK-ASR-3B, Nemotron Transcribe, Ming-3.0-ASR-Tiny, Nemotron 3 Diarization (Sortformer), Hy-SimulMT, Qwen3-TTS, Fun-CosyVoice3, Zonos2, Zonos3,
-> Audar-TTS, Higgs Audio v3, Ming-3.0-TTS, FireRedTTS3, Qwen3-Omni, MiniMax Music 3, YuE2, MiniCPM-o, Ming-Omni, Ming-Omni-TTS, Ming-3.0-audio-tiny, Nemotron VoiceChat, PersonaPlex, AuK/AuK-Flash, dots.tts and Cosmos3 Nano all serve end-to-end on Intel XPU**
-> (Qwen3-ASR, Whisper ASR, Fun-ASR-Nano, Nemotron 3.5 ASR, MOSS-Transcribe-Diarize, ARK-ASR-3B, Ming-3.0-ASR-Tiny, Nemotron 3 Diarization, Qwen3-TTS, Fun-CosyVoice3, Audar-TTS, Higgs Audio v3, Ming-3.0-TTS, FireRedTTS3, MiniCPM-o, PersonaPlex, AuK/AuK-Flash, dots.tts and YuE2 single-card;
+> Audar-TTS, Higgs Audio v3, Ming-3.0-TTS, FireRedTTS3, Qwen3-Omni, MiniMax Music 3, YuE2, MiniCPM-o, Ming-Omni, Ming-Omni-TTS, Ming-3.0-audio-tiny, Nemotron VoiceChat, PersonaPlex, Haru, MIBURI, ELLSA 2, Fish Audio Drama 3, AuK/AuK-Flash, dots.tts and Cosmos3 Nano all serve end-to-end on Intel XPU**
+> (Qwen3-ASR, Whisper ASR, Fun-ASR-Nano, Nemotron 3.5 ASR, ARK-ASR-3B, Ming-3.0-ASR-Tiny, Nemotron 3 Diarization, Qwen3-TTS, Fun-CosyVoice3, Audar-TTS, Higgs Audio v3, Ming-3.0-TTS, FireRedTTS3, MiniCPM-o, PersonaPlex, Haru, MIBURI, AuK/AuK-Flash, dots.tts and YuE2 single-card;
+> MOSS-Transcribe-Diarize single-card, per its [cookbook](../cookbook/moss_transcribe_diarize.md);
 > Zonos2 and Zonos3 single-card with decode graphs; MiniMax Music 3, Ming-Omni-TTS, Ming-3.0-audio-tiny and Nemotron VoiceChat need two cards;
 > Cosmos3 Nano one card per stage, per its [cookbook](../cookbook/cosmos3_nano.md#intel-xpu);
+> ELLSA 2's motion stage on one card, with its chat, ASR and TTS services on a card each;
 > Ming-Omni chat single-card and speech two-card, with the thinker offloaded to host memory;
-> Hy-SimulMT and Nemotron Transcribe across 4 cards and the Qwen3-Omni thinker across 8 cards with tensor parallelism).
+> Hy-SimulMT and Nemotron Transcribe across 4 cards, Fish Audio Drama 3's engine across 4 cards with its preprocessing and vocoder on two more, and the Qwen3-Omni thinker across 8 cards with tensor parallelism).
 
 ### Speculative decoding (DFlash and DSpark drafts)
 
-On Intel XPU, `sgl-omni serve` adds a model's published draft by default only where the draft was faster than plain decoding on Arc Pro B60 at low concurrency and never more than 4% slower up to the stage's default concurrency cap (64 for Qwen3-ASR-1.7B, 32 for Fun-CosyVoice3): Qwen3-ASR-1.7B (DFlash) and Fun-CosyVoice3 (DSpark). The default applies when the model is served by its Hugging Face id, such as `Qwen/Qwen3-ASR-1.7B`, or a Hugging Face cache snapshot of it. A checkpoint in a local directory, as in the Qwen3-ASR launch above, serves plain decoding unless the draft is named, as in the opt-in example below. To serve either model without its draft, add `--asr.engine.disable_speculative_decoding true` or `--tts_engine.engine.disable_speculative_decoding true`. On a 24 GB card the Qwen3-ASR-1.7B draft takes 21% of the KV pool (79,997 tokens against 101,272) plus a 1.5 GB draft pool; Fun-CosyVoice3 sizes its pool by its 32-request cap, so its draft costs no KV capacity.
+On Intel XPU, `sgl-omni serve` adds a model's published draft by default only where the draft was faster than plain decoding on Arc Pro B60 at low concurrency and never more than 4% slower up to the stage's default concurrency cap (64 for Qwen3-ASR-1.7B, 32 for Fun-CosyVoice3): Qwen3-ASR-1.7B (DFlash) and Fun-CosyVoice3 (DSpark). The default applies when the model is served by its Hugging Face id, such as `Qwen/Qwen3-ASR-1.7B`, with or without an `@<revision>` pin, or a Hugging Face cache snapshot of it, and only on a stage with `tp_size` 1. A checkpoint in a local directory, as in the Qwen3-ASR launch above, serves plain decoding unless the draft is named, as in the opt-in example below. To serve either model without its draft, add `--asr.engine.disable_speculative_decoding true` or `--tts_engine.engine.disable_speculative_decoding true`. On a 24 GB card the Qwen3-ASR-1.7B draft takes 21% of the KV pool (79,997 tokens against 101,272) plus a 1.5 GB draft pool; Fun-CosyVoice3 sizes its pool by its 32-request cap, so its draft costs no KV capacity.
 
 | Model | Draft | On XPU | Draft over plain decoding, Arc Pro B60 |
 |---|---|---|---|
@@ -1293,7 +1278,7 @@ On Intel XPU, `sgl-omni serve` adds a model's published draft by default only wh
 | MOSS-Transcribe-Diarize | DFlash | opt-in | 1.49-1.51x requests/s at 1 concurrent, 0.74-0.75x at 8, 0.43-0.51x at 32 and 64 |
 | MOSS-Transcribe-Diarize, `-dflash2` draft | DFlash | opt-in | 1.39-1.50x requests/s at 1 concurrent, 0.76-0.77x at 8, 0.53-0.55x at 32; WER unchanged |
 | ARK-ASR-3B | DFlash | opt-in | 1.96-1.99x requests/s at 1 concurrent, 1.23-1.26x at 8, 0.92-0.94x at 32, 0.84-0.89x at 64; WER unchanged |
-| Ming-3.0-ASR-Tiny | DSpark | opt-in, [B60 config](#ming-30-asr-tiny-speech-to-text-single-xpu) | 1.30-1.32x requests/s at 1 concurrent, 1.13-1.16x at 8, 0.91-0.95x at 32, 0.93x at 64; WER unchanged |
+| Ming-3.0-ASR-Tiny | DSpark | opt-in, [B60 config](installation_xpu.md#ming-30-asr-tiny-speech-to-text-single-xpu) | 1.30-1.32x requests/s at 1 concurrent, 1.13-1.16x at 8, 0.91-0.95x at 32, 0.93x at 64; WER unchanged |
 | MiniCPM-o 4.5 thinker | DSpark | opt-in | 1.60-1.67x tokens/s at 1 concurrent, 1.08x at 4, 0.45-0.47x at 16 |
 
 The opt-in drafts lose under load because the B60 becomes compute-bound: every request verifies a whole block, and the rejected tokens cost more than plain decoding's one token. Opt in when a stage serves few concurrent requests, for example:
@@ -1311,4 +1296,4 @@ Under a draft on XPU:
 - DFlash drafts without a candidate selector, and EAGLE-family, STANDALONE and NGRAM drafts, verify greedily on XPU. A request that samples (`temperature` above 0 with `top_k` other than 1) and asks for more than one token, so its tokens go through a draft verify, returns HTTP 400 naming `temperature` and Intel XPU rather than decoding greedily. A one-token request samples its token in the target prefill and is served. Serve without the draft to sample longer outputs. DSpark drafts, and DFlash drafts with a candidate selector such as MOSS-Transcribe-Diarize's `-dflash2`, sample as on CUDA.
 - For Qwen3-ASR, Fun-ASR-Nano and MOSS-Transcribe-Diarize, `repetition_penalty` is applied in the DFlash verify, as on CUDA. The MiniCPM-o thinker's DSpark draft refuses it on XPU with HTTP 400.
 
-The table lists every draft run on XPU. One draft is refused there: Whisper's STANDALONE draft. The other registered drafts have not been run on XPU: the Qwen3-Omni thinker's DFlash and EAGLE3 drafts, the MiniCPM-o talker's DSpark draft, Ming-3.0-audio-flash's DFlash draft, the older `yuekai/cosyvoice3_llm_dspark` Fun-CosyVoice3 draft and the NEXTN drafts.
+The table lists every draft run on XPU. One draft is refused there: Whisper's STANDALONE draft. The other registered drafts have not been run on XPU: the Qwen3-Omni thinker's two DFlash drafts and its EAGLE3 draft, the MiniCPM-o talker's DSpark draft, Ming-3.0-audio-flash's DFlash draft, the older `yuekai/cosyvoice3_llm_dspark` Fun-CosyVoice3 draft and the NEXTN drafts.
