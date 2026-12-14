@@ -284,7 +284,7 @@ class OmniPlatform(DeviceMixin):
         warmup captures."""
         return True
 
-    def enable_thinker_decode_graph(self) -> bool:
+    def enable_thinker_decode_graph(self, *, has_paged_experts: bool) -> bool:
         return True
 
     def decodes_draft_synchronously(self) -> bool:

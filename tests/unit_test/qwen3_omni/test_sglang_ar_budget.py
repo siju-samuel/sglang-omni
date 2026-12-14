@@ -936,7 +936,11 @@ def thinker_overrides(
         return inner(model_path, context_length, **overrides)
 
     monkeypatch.setattr(qwen_stages, "build_sglang_server_args", recording_builder)
-    monkeypatch.setattr(current_platform, "enable_thinker_decode_graph", lambda: allows)
+    monkeypatch.setattr(
+        current_platform,
+        "enable_thinker_decode_graph",
+        lambda *, has_paged_experts: allows,
+    )
     qwen_stages.create_sglang_thinker_executor_from_config(
         "dummy", total_gpu_memory_fraction=0.75, **kwargs
     )
@@ -952,6 +956,29 @@ def test_thinker_decode_graph_follows_the_platform_gate(
     assert overrides.get("disable_decode_cuda_graph") is expected
     # The gate reaches for the decode key only, never the global switch.
     assert overrides["disable_cuda_graph"] is False
+
+
+@pytest.mark.parametrize(
+    "server_args_overrides, expected",
+    [(None, False), ({"enable_paged_experts": True}, True)],
+)
+def test_thinker_decode_graph_gate_is_told_whether_the_thinker_pages_its_experts(
+    monkeypatch, server_args_overrides: dict[str, object] | None, expected: bool
+) -> None:
+    seen: list[bool] = []
+    patch_thinker_startup(monkeypatch)
+    monkeypatch.setattr(
+        current_platform,
+        "enable_thinker_decode_graph",
+        lambda *, has_paged_experts: seen.append(has_paged_experts) or True,
+    )
+    qwen_stages.create_sglang_thinker_executor_from_config(
+        "dummy",
+        total_gpu_memory_fraction=0.75,
+        server_args_overrides=server_args_overrides,
+    )
+
+    assert seen == [expected]
 
 
 def test_thinker_decode_graph_stays_available_to_an_explicit_override(

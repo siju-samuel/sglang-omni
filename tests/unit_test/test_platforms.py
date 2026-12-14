@@ -451,6 +451,27 @@ def test_only_xpu_keeps_the_gdn_extend_out_of_the_prefill_graphs(
     assert platform.supports_graph_captured_gdn_extend() is captures_gdn_extend
 
 
+@pytest.mark.parametrize(
+    ("platform", "has_paged_experts", "captures_thinker_decode"),
+    [
+        (XPUOmniPlatform(), False, False),
+        (XPUOmniPlatform(), True, True),
+        (CUDAOmniPlatform(), False, True),
+        (CUDAOmniPlatform(), True, True),
+        (NPUOmniPlatform(), False, True),
+        (CPUOmniPlatform(), False, True),
+    ],
+)
+def test_xpu_captures_the_thinker_decode_graph_only_when_the_thinker_pages_its_experts(
+    platform: OmniPlatform, has_paged_experts: bool, captures_thinker_decode: bool
+) -> None:
+    """A paged thinker serves on one card, so its decode graph holds no collective, and its device-planned page-ins run only inside that graph."""
+    assert (
+        platform.enable_thinker_decode_graph(has_paged_experts=has_paged_experts)
+        is captures_thinker_decode
+    )
+
+
 def test_a_platform_declines_a_device_that_is_not_its_own() -> None:
     """A caller holding a tensor's device does not have to check that first."""
     platform = CUDAOmniPlatform()

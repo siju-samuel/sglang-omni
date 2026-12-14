@@ -1094,7 +1094,7 @@ Unlike the CUDA path, a fixed `seed` is not bit-exact on XPU. The fp32 GEMMs who
 
 ### Qwen3-Omni (30B-A3B MoE, multi-XPU tensor parallel)
 
-The 30B MoE does not fit one 24 GB card; shard the thinker across GPUs with tensor parallelism.
+The 30B MoE does not fit one 24 GB card; shard the thinker across GPUs with tensor parallelism, or serve it on one card with [paged experts](#paged-experts-moe-thinker-on-one-xpu).
 `--text-only` serves the thinker (chat) without the talker/speech stages. The text-only config normally puts every stage in the `pipeline` process, so give the TP thinker an otherwise-unused process name before enabling TP:
 
 **Launch**
@@ -1218,7 +1218,7 @@ A seed repeats a take byte for byte on one server here, over 12 repeats at the r
 ### Ming-Omni (omni chat and speech, one or two XPUs)
 
 Ming-flash-omni-2.0's thinker holds 194 GiB of bf16 weights, so on 24 GB cards it runs TP=1 with
-`cpu_offload_gb 190`. Offload re-uploads weights inside a captured region and outside the KV budget,
+`cpu_offload_gb 190`. [Paged experts](#paged-experts-moe-thinker-on-one-xpu) serve the same thinker on one card about 48x faster per token. Offload re-uploads weights inside a captured region and outside the KV budget,
 so disable the decode graph and keep `--mem-fraction-static` at 0.30. Staging the offloaded weights
 can take longer than the default 600 s startup timeout.
 **Launch**
@@ -1338,6 +1338,49 @@ Health check for any of the above: `curl http://localhost:8000/v1/models`.
 > Cosmos3 Nano one card per stage, per its [cookbook](../cookbook/cosmos3_nano.md#intel-xpu);
 > Ming-Omni chat single-card and speech two-card, with the thinker offloaded to host memory;
 > Hy-SimulMT and Nemotron Transcribe across 4 cards and the Qwen3-Omni thinker across 8 cards with tensor parallelism).
+
+### Paged experts (MoE thinker on one XPU)
+
+A MoE thinker that does not fit one 24 GB card can serve on one card with SGLang's paged experts. Every routed expert stays in pinned host memory, each MoE layer keeps K of them on the card, and a step pages in the experts it routes to before it runs. Enable it on the stage:
+
+```bash
+--thinker.engine.enable_paged_experts true --thinker.engine.paged_experts_num_resident 24
+```
+
+- It needs an SGLang build that pages experts on Intel XPU ([sgl-project/sglang#55740](https://github.com/sgl-project/sglang/pull/55740)). SGLang 1.0.0 pages experts on CUDA only.
+- Pinned host memory holds every routed expert: 54 GiB for the Qwen3-Omni thinker and 186 GiB for Ming-flash-omni-2.0.
+- A paged stage runs on one card. Paged experts reject tensor and expert parallelism.
+- Set K. `auto` sizes K from the card's free memory after loading, so it can take the memory of stages that share the card. Each 8 resident experts cost 3.4 GiB of card memory for the Qwen3-Omni thinker and 5.8 GiB for Ming-flash-omni-2.0.
+- A paged thinker keeps its decode graph, which covers up to K / top-k concurrent requests (3 at K=24 with top-8 routing); a larger batch decodes eager. Every prefill pages in most experts, so even a short prompt waits about a second for its first token.
+
+**Launch**
+
+```bash
+# Qwen3-Omni thinker (text out) on one card
+ZE_AFFINITY_MASK=0 sgl-omni serve --model-path Qwen/Qwen3-Omni-30B-A3B-Instruct \
+  --text-only --thinker.process thinker --thinker.tp_size 1 --thinker.gpu 0 \
+  --thinker.engine.enable_paged_experts true --thinker.engine.paged_experts_num_resident 24 \
+  --thinker.engine.mem_fraction_static 0.75 --host 0.0.0.0 --port 8000
+
+# Ming-flash-omni-2.0 thinker (text out) on one card
+export SGLANG_OMNI_STARTUP_TIMEOUT=1800
+ZE_AFFINITY_MASK=0 sgl-omni serve --model-path inclusionAI/Ming-flash-omni-2.0 \
+  --model-name ming-omni --text-only \
+  --thinker.tp_size 1 --thinker.gpu 0 --audio_encoder.gpu 0 --image_encoder.gpu 0 \
+  --mem-fraction-static 0.80 --thinker.engine.max_total_tokens 32768 \
+  --thinker.engine.enable_paged_experts true --thinker.engine.paged_experts_num_resident 16 \
+  --host 0.0.0.0 --port 8000
+```
+
+Measured on one Arc Pro B60, one greedy request at a time:
+
+| Thinker | Time per output token | First token, 2k-token prompt |
+|---|---|---|
+| Qwen3-Omni, paged K=16 | 83 ms | 4.2 s |
+| Qwen3-Omni, paged K=24 | 64-68 ms | 4.0 s |
+| Qwen3-Omni, paged K=32 (`--thinker.engine.max_total_tokens 8192`) | 53-56 ms | 3.9 s |
+| Ming-flash-omni-2.0, paged K=16 | 158-163 ms | 7.0-7.6 s |
+| Ming-flash-omni-2.0, `cpu_offload_gb 190` (the recipe above) | 7.6 s | |
 
 ### Speculative decoding (DFlash and DSpark drafts)
 

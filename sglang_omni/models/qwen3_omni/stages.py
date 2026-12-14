@@ -1353,7 +1353,9 @@ def create_sglang_thinker_executor_from_config(
     else:
         pass
 
-    if not current_platform.enable_thinker_decode_graph():
+    if not current_platform.enable_thinker_decode_graph(
+        has_paged_experts=bool(overrides.get("enable_paged_experts", False))
+    ):
         overrides.setdefault("disable_decode_cuda_graph", True)
     else:
         pass
